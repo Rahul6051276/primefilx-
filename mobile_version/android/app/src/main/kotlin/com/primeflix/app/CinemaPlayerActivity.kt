@@ -68,6 +68,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Collections
@@ -186,6 +187,16 @@ class CinemaPlayerActivity : Activity() {
     private val hideHudRunnable = Runnable { setHudVisible(false) }
     private val hideUnlockRunnable = Runnable { unlockBtn.visibility = View.GONE }
     private val hideFeedbackRunnable = Runnable { feedbackBadge.visibility = View.GONE }
+    private val startupWatchdogRunnable = Runnable {
+        if (!isSafeUi()) return@Runnable
+        val exo = player ?: return@Runnable
+        if (!exo.isPlaying && exo.currentPosition <= 0L && errorOverlay.visibility != View.VISIBLE) {
+            if (!userManuallyPickedSource && activeSourceIndex + 1 < streamSources.size) {
+                retriedCurrentSourceCount = 0
+                switchToStreamSource(activeSourceIndex + 1)
+            }
+        }
+    }
     private val progressRunnable = object : Runnable {
         override fun run() {
             if (!isSafeUi()) return
@@ -352,6 +363,32 @@ class CinemaPlayerActivity : Activity() {
         }
     }
 
+    private fun extractCleanStreamUrl(raw: String, endpoint: String): String {
+        var s = raw.trim()
+        if (s.isEmpty()) return ""
+        val httpPos = s.indexOf("http://")
+        val httpsPos = s.indexOf("https://")
+        val urlStart = when {
+            httpPos >= 0 && httpsPos >= 0 -> minOf(httpPos, httpsPos)
+            httpPos >= 0 -> httpPos
+            httpsPos >= 0 -> httpsPos
+            else -> -1
+        }
+        if (urlStart >= 0) {
+            return s.substring(urlStart).trim()
+        }
+        if (s.startsWith("/") && endpoint.startsWith("http")) {
+            return try {
+                val u = URI(endpoint)
+                val portPart = if (u.port > 0) ":${u.port}" else ""
+                "${u.scheme}://${u.host}$portPart$s"
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+        return ""
+    }
+
     private fun performStalkerHandshake(
         rawPortal: String,
         mac: String,
@@ -394,7 +431,7 @@ class CinemaPlayerActivity : Activity() {
         for (ep in endpoints) {
             val hsStr = httpGetWithHeaders(
                 "$ep?type=stb&action=handshake&token=&prehash=&JsHttpRequest=1-xml",
-                9000,
+                8000,
                 mapOf(
                     "User-Agent" to magUa,
                     "X-User-Agent" to "Model: MAG250; Link: WiFi",
@@ -416,7 +453,7 @@ class CinemaPlayerActivity : Activity() {
                         )
                         httpGetWithHeaders(
                             "$ep?type=stb&action=get_profile&hd=1&device_id=${URLEncoder.encode(dev1, "UTF-8")}&device_id2=${URLEncoder.encode(dev2, "UTF-8")}&JsHttpRequest=1-xml",
-                            6000,
+                            5000,
                             authHeaders
                         )
                         return Pair(ep, authHeaders)
@@ -436,7 +473,7 @@ class CinemaPlayerActivity : Activity() {
         try {
             val resStr = httpGetWithHeaders(
                 "$endpoint?type=vod&action=get_ordered_list&movie_id=${URLEncoder.encode(movieId, "UTF-8")}&p=1&JsHttpRequest=1-xml",
-                10_000,
+                8000,
                 headers
             )
             if (resStr.contains("{")) {
@@ -459,21 +496,20 @@ class CinemaPlayerActivity : Activity() {
         rawCmd: String,
         episode: Int
     ): String {
-        var cleanCmd = rawCmd.trim()
-        if (cleanCmd.startsWith("ffmpeg ")) {
-            cleanCmd = cleanCmd.substring(7).trim()
+        val directInCmd = extractCleanStreamUrl(rawCmd, endpoint)
+        if (directInCmd.isNotEmpty()) {
+            return directInCmd
         }
-        if (cleanCmd.startsWith("http://") || cleanCmd.startsWith("https://")) {
-            return cleanCmd
-        }
+
+        val cleanCmd = rawCmd.trim()
         var conn: HttpURLConnection? = null
         return try {
             val encodedCmd = URLEncoder.encode(cleanCmd, "UTF-8")
             val epParam = if (episode > 0) "&series=$episode" else ""
             val reqUrl = "$endpoint?type=$mediaType&action=create_link&cmd=$encodedCmd$epParam&JsHttpRequest=1-xml"
             conn = (URL(reqUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 10_000
-                readTimeout = 10_000
+                connectTimeout = 9_000
+                readTimeout = 9_000
                 requestMethod = "GET"
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
@@ -482,15 +518,8 @@ class CinemaPlayerActivity : Activity() {
                 val jsonStart = body.indexOf('{')
                 val cleanJson = if (jsonStart > 0) body.substring(jsonStart) else body
                 val jsObj = JSONObject(cleanJson).optJSONObject("js")
-                var playCmd = jsObj?.optString("cmd", "")?.trim().orEmpty()
-                if (playCmd.startsWith("ffmpeg ")) {
-                    playCmd = playCmd.substring(7).trim()
-                }
-                if (playCmd.startsWith("http://") || playCmd.startsWith("https://")) {
-                    playCmd
-                } else {
-                    ""
-                }
+                val playCmd = jsObj?.optString("cmd", "")?.trim().orEmpty()
+                extractCleanStreamUrl(playCmd, endpoint)
             } else {
                 ""
             }
@@ -524,7 +553,6 @@ class CinemaPlayerActivity : Activity() {
             }
         }
 
-        try { Thread.sleep(250) } catch (_: Throwable) {}
         val portalRaw = src.stalkerPortalRaw.ifEmpty { src.stalkerEndpoint }
         val freshAuth = performStalkerHandshake(
             portalRaw,
@@ -555,11 +583,17 @@ class CinemaPlayerActivity : Activity() {
         return Pair("", src.headers)
     }
 
+    private fun armStartupWatchdog() {
+        handler.removeCallbacks(startupWatchdogRunnable)
+        handler.postDelayed(startupWatchdogRunnable, 8500)
+    }
+
     private fun resolveAndStartSource(
         src: StreamSourceItem,
         isInitial: Boolean,
         resumePosMs: Long = 0L
     ) {
+        armStartupWatchdog()
         if (src.stalkerEndpoint.isNotEmpty() && (src.stalkerCmd.isNotEmpty() || src.stalkerItemId.isNotEmpty())) {
             activeStalkerSource = src
             cachedStalkerPlayUrl = ""
@@ -570,13 +604,14 @@ class CinemaPlayerActivity : Activity() {
                 handler.post {
                     if (!isSafeUi()) return@post
                     if (freshUrl.isEmpty()) {
+                        handler.removeCallbacks(startupWatchdogRunnable)
                         loadingSpinner.visibility = View.GONE
                         pendingResumePositionMs = 0L
                         if (!userManuallyPickedSource && activeSourceIndex + 1 < streamSources.size) {
                             retriedCurrentSourceCount = 0
                             switchToStreamSource(activeSourceIndex + 1)
                         } else {
-                            showError("Selected stream (${src.title}) unavailable on server. Try Retry or Switch Source.")
+                            showError("Selected stream (${src.title}) unavailable on server. Try Switch Source.")
                         }
                     } else {
                         val updatedSrc = src.copy(headers = freshHeaders)
@@ -641,7 +676,7 @@ class CinemaPlayerActivity : Activity() {
         exo.prepare()
         exo.playWhenReady = true
         if (resumePosMs <= 0L) {
-            showFeedback("Playing: ${selected.title}")
+            showFeedback("Playing: ${selected.server} • ${selected.title}")
         }
     }
 
@@ -2295,13 +2330,12 @@ class CinemaPlayerActivity : Activity() {
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(20_000)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(15_000)
             .setUserAgent(userAgent)
         httpDataSourceFactory = httpFactory
         applyHeadersToHttpFactory(headers)
 
-        // Har seek (Range request) par Stalker ka naya single-use play_token auto-resolve hoga
         val resolvingFactory = ResolvingDataSource.Factory(httpFactory) { dataSpec ->
             val stSrc = activeStalkerSource
             if (stSrc != null && (stSrc.stalkerCmd.isNotEmpty() || stSrc.stalkerItemId.isNotEmpty())) {
@@ -2376,6 +2410,7 @@ class CinemaPlayerActivity : Activity() {
                 if (!isSafeUi()) return
                 loadingSpinner.visibility = if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
                 if (state == Player.STATE_READY) {
+                    handler.removeCallbacks(startupWatchdogRunnable)
                     retriedCurrentSourceCount = 0
                     pendingResumePositionMs = 0L
                     applyResizeModeToPlayer(resizeModes[resizeIndex])
@@ -2383,11 +2418,12 @@ class CinemaPlayerActivity : Activity() {
                         attachLoudnessEnhancer(exo.audioSessionId)
                     }
                 } else if (state == Player.STATE_ENDED && exo.duration <= 0L) {
+                    handler.removeCallbacks(startupWatchdogRunnable)
                     if (!userManuallyPickedSource && activeSourceIndex + 1 < streamSources.size) {
                         retriedCurrentSourceCount = 0
                         switchToStreamSource(activeSourceIndex + 1)
                     } else {
-                        showError("Stream empty or expired. Try Retry or Switch Source.")
+                        showError("Stream empty or expired. Try Switch Source.")
                     }
                 }
                 updatePlayPauseLabel()
@@ -2396,6 +2432,9 @@ class CinemaPlayerActivity : Activity() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isSafeUi()) return
+                if (isPlaying) {
+                    handler.removeCallbacks(startupWatchdogRunnable)
+                }
                 updatePlayPauseLabel()
             }
 
@@ -2412,12 +2451,14 @@ class CinemaPlayerActivity : Activity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (!isSafeUi()) return
+                handler.removeCallbacks(startupWatchdogRunnable)
                 loadingSpinner.visibility = View.GONE
                 val currentSrc = streamSources.getOrNull(activeSourceIndex)
                 val resumePos = pendingResumePositionMs.takeIf { it > 0L }
                     ?: exo.currentPosition.coerceAtLeast(0L)
 
-                if (currentSrc != null && currentSrc.stalkerEndpoint.isNotEmpty() && retriedCurrentSourceCount < 2) {
+                // Sirf tabhi usi source par retry karein jab movie pehle se chal rahi thi (seek ke waqt)
+                if (resumePos > 2000L && currentSrc != null && currentSrc.stalkerEndpoint.isNotEmpty() && retriedCurrentSourceCount < 2) {
                     retriedCurrentSourceCount++
                     pendingResumePositionMs = resumePos
                     loadingSpinner.visibility = View.VISIBLE
