@@ -66,7 +66,7 @@ class _InternalPlayerState extends State<InternalPlayer> {
     final tmdbKey = await AppSettingsService.getTmdbApiKey();
     final seekSeconds = await AppSettingsService.getSeekSeconds();
     final directXtream = await AppSettingsService.getDirectXtream();
-    final directStalker = await AppSettingsService.getDirectStalker();
+    final directStalkers = await AppSettingsService.getDirectStalkers();
 
     final List extraProviders = [];
     if ((directXtream['url'] ?? '').isNotEmpty &&
@@ -80,16 +80,24 @@ class _InternalPlayerState extends State<InternalPlayer> {
         'xc_password': directXtream['password'],
       });
     }
-    if ((directStalker['url'] ?? '').isNotEmpty &&
-        (directStalker['mac'] ?? '').isNotEmpty) {
-      extraProviders.add({
-        'name': 'Stalker Portal (Direct)',
-        'type': 'stalker',
-        'portal_url': directStalker['url'],
-        'mac': directStalker['mac'],
-        'device_id1': directStalker['device_id1'] ?? '',
-        'device_id2': directStalker['device_id2'] ?? '',
-      });
+
+    if (directStalkers is List) {
+      for (int i = 0; i < directStalkers.length; i++) {
+        final st = directStalkers[i];
+        if (st is! Map) continue;
+        final stUrl = (st['url'] ?? '').toString().trim();
+        final stMac = (st['mac'] ?? '').toString().trim();
+        if (stUrl.isNotEmpty && stMac.isNotEmpty) {
+          extraProviders.add({
+            'name': 'Stalker #${i + 1}',
+            'type': 'stalker',
+            'portal_url': stUrl,
+            'mac': stMac,
+            'device_id1': (st['device_id1'] ?? '').toString(),
+            'device_id2': (st['device_id2'] ?? '').toString(),
+          });
+        }
+      }
     }
 
     try {

@@ -3,6 +3,30 @@ import '../services/app_settings_service.dart';
 import '../services/stalker_service.dart';
 import '../services/stream_service.dart';
 
+class _StalkerFormControllers {
+  final TextEditingController url;
+  final TextEditingController mac;
+  final TextEditingController dev1;
+  final TextEditingController dev2;
+
+  _StalkerFormControllers({
+    String urlText = '',
+    String macText = '',
+    String dev1Text = '',
+    String dev2Text = '',
+  })  : url = TextEditingController(text: urlText),
+        mac = TextEditingController(text: macText),
+        dev1 = TextEditingController(text: dev1Text),
+        dev2 = TextEditingController(text: dev2Text);
+
+  void dispose() {
+    url.dispose();
+    mac.dispose();
+    dev1.dispose();
+    dev2.dispose();
+  }
+}
+
 class SettingsScreen extends StatefulWidget {
   final VoidCallback? onSettingsUpdated;
 
@@ -25,11 +49,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _xtreamUserController = TextEditingController();
   final _xtreamPassController = TextEditingController();
 
-  // Direct Stalker Controllers
-  final _stalkerUrlController = TextEditingController();
-  final _stalkerMacController = TextEditingController();
-  final _stalkerDev1Controller = TextEditingController();
-  final _stalkerDev2Controller = TextEditingController();
+  // Multi Stalker Controllers
+  final List _stalkerForms = [];
 
   int _seekSeconds = 15;
   int _providerCount = 0;
@@ -43,15 +64,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadCurrentSettings();
   }
 
-  Future<void> _loadCurrentSettings() async {
+  Future _loadCurrentSettings() async {
     final gist = await AppSettingsService.getGistUrl();
     final tmdb = await AppSettingsService.getTmdbApiKey();
     final seek = await AppSettingsService.getSeekSeconds();
     final xtream = await AppSettingsService.getDirectXtream();
-    final stalker = await AppSettingsService.getDirectStalker();
+    final stalkers = await AppSettingsService.getDirectStalkers();
     final providers = await StreamService.loadProviders();
 
     if (!mounted) return;
+    for (final f in _stalkerForms) {
+      f.dispose();
+    }
+    _stalkerForms.clear();
+
+    if (stalkers is List && stalkers.isNotEmpty) {
+      for (final s in stalkers) {
+        if (s is Map) {
+          _stalkerForms.add(_StalkerFormControllers(
+            urlText: (s['url'] ?? '').toString(),
+            macText: (s['mac'] ?? '').toString(),
+            dev1Text: (s['device_id1'] ?? '').toString(),
+            dev2Text: (s['device_id2'] ?? '').toString(),
+          ));
+        }
+      }
+    } else {
+      _stalkerForms.add(_StalkerFormControllers());
+    }
+
     setState(() {
       _gistController.text = gist;
       _tmdbController.text = tmdb;
@@ -59,15 +100,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _xtreamUrlController.text = xtream['url'] ?? '';
       _xtreamUserController.text = xtream['username'] ?? '';
       _xtreamPassController.text = xtream['password'] ?? '';
-      _stalkerUrlController.text = stalker['url'] ?? '';
-      _stalkerMacController.text = stalker['mac'] ?? '';
-      _stalkerDev1Controller.text = stalker['device_id1'] ?? '';
-      _stalkerDev2Controller.text = stalker['device_id2'] ?? '';
       _providerCount = providers.length;
     });
   }
 
-  Future<void> _saveSettings() async {
+  void _addStalkerAccount() {
+    setState(() {
+      _stalkerForms.add(_StalkerFormControllers());
+    });
+  }
+
+  void _removeStalkerAccount(int index) {
+    if (index < 0 || index >= _stalkerForms.length) return;
+    setState(() {
+      final removed = _stalkerForms.removeAt(index);
+      removed.dispose();
+      if (_stalkerForms.isEmpty) {
+        _stalkerForms.add(_StalkerFormControllers());
+      }
+    });
+  }
+
+  Future _saveSettings() async {
     if (_isSaving) return;
     setState(() => _isSaving = true);
 
@@ -78,24 +132,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
       username: _xtreamUserController.text,
       password: _xtreamPassController.text,
     );
-    await AppSettingsService.setDirectStalker(
-      url: _stalkerUrlController.text,
-      mac: _stalkerMacController.text,
-      deviceId1: _stalkerDev1Controller.text,
-      deviceId2: _stalkerDev2Controller.text,
-    );
+
+    final List stalkerListToSave = [];
+    int connectedStalkers = 0;
+    int totalConfiguredStalkers = 0;
+
+    for (int i = 0; i < _stalkerForms.length; i++) {
+      final form = _stalkerForms[i] as _StalkerFormControllers;
+      final pUrl = form.url.text.trim();
+      final pMac = form.mac.text.trim().toUpperCase();
+      final pDev1 = form.dev1.text.trim();
+      final pDev2 = form.dev2.text.trim();
+
+      if (pUrl.isNotEmpty && pMac.isNotEmpty) {
+        totalConfiguredStalkers++;
+        stalkerListToSave.add({
+          'name': 'Stalker ${totalConfiguredStalkers}',
+          'url': pUrl,
+          'mac': pMac,
+          'device_id1': pDev1,
+          'device_id2': pDev2,
+        });
+
+        final auth = await StalkerService.authenticate(
+          portalUrl: pUrl,
+          mac: pMac,
+          deviceId1: pDev1,
+          deviceId2: pDev2,
+        );
+        if (auth != null) {
+          connectedStalkers++;
+        }
+      }
+    }
+
+    await AppSettingsService.setDirectStalkers(stalkerListToSave);
 
     String stalkerStatus = '';
-    if (_stalkerUrlController.text.trim().isNotEmpty &&
-        _stalkerMacController.text.trim().isNotEmpty) {
-      final auth = await StalkerService.authenticate(
-        portalUrl: _stalkerUrlController.text,
-        mac: _stalkerMacController.text,
-        deviceId1: _stalkerDev1Controller.text,
-        deviceId2: _stalkerDev2Controller.text,
-      );
+    if (totalConfiguredStalkers > 0) {
       stalkerStatus =
-          auth != null ? ' • Stalker Connected ✓' : ' • Stalker Auth Failed';
+          ' • Stalker: $connectedStalkers/$totalConfiguredStalkers Connected';
     }
 
     final count = await StreamService.saveAndConnectGistUrl(_gistController.text);
@@ -152,10 +228,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _xtreamUrlController.dispose();
     _xtreamUserController.dispose();
     _xtreamPassController.dispose();
-    _stalkerUrlController.dispose();
-    _stalkerMacController.dispose();
-    _stalkerDev1Controller.dispose();
-    _stalkerDev2Controller.dispose();
+    for (final f in _stalkerForms) {
+      f.dispose();
+    }
     super.dispose();
   }
 
@@ -309,7 +384,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
           const SizedBox(height: 16),
 
-          // 3. Direct Stalker Portal (MAC + Device ID 1 & 2)
+          // 3. Multi Stalker Portals (MAC + Device ID 1 & 2)
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -324,58 +399,122 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   children: [
                     const Icon(Icons.router_rounded, color: _primeBlue),
                     const SizedBox(width: 8),
-                    const Expanded(
+                    Expanded(
                       child: Text(
-                        'Stalker Portal (MAC & Device ID)',
-                        style: TextStyle(
+                        'Stalker Portals (${_stalkerForms.length})',
+                        style: const TextStyle(
                           color: Colors.white,
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
                     ),
-                    if (_stalkerUrlController.text.isNotEmpty)
-                      TextButton(
-                        onPressed: () {
-                          setState(() {
-                            _stalkerUrlController.clear();
-                            _stalkerMacController.clear();
-                            _stalkerDev1Controller.clear();
-                            _stalkerDev2Controller.clear();
-                          });
-                        },
-                        child: const Text(
-                          'Clear',
-                          style: TextStyle(color: Colors.redAccent, fontSize: 12),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _primeBlue.withOpacity(0.2),
+                        foregroundColor: _primeBlue,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: const BorderSide(color: _primeBlue, width: 1),
                         ),
                       ),
+                      onPressed: _addStalkerAccount,
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text(
+                        'Add Stalker',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  'Stalker Portal URL, MAC Address, Device ID 1 aur Device ID 2 dalein:',
+                  'Ek se zyada Stalker Portal accounts (URL, MAC, Device ID 1 & 2) add kar sakte hain:',
                   style: TextStyle(color: Colors.white60, fontSize: 12.5),
                 ),
                 const SizedBox(height: 12),
-                _buildInput(
-                  controller: _stalkerUrlController,
-                  hint: 'Portal URL (e.g. http://portal.example.com/c)',
-                ),
-                const SizedBox(height: 10),
-                _buildInput(
-                  controller: _stalkerMacController,
-                  hint: 'MAC Address (e.g. 00:1A:79:XX:XX:XX)',
-                ),
-                const SizedBox(height: 10),
-                _buildInput(
-                  controller: _stalkerDev1Controller,
-                  hint: 'Device ID 1 (Optional)',
-                ),
-                const SizedBox(height: 10),
-                _buildInput(
-                  controller: _stalkerDev2Controller,
-                  hint: 'Device ID 2 (Optional)',
-                ),
+                ...List.generate(_stalkerForms.length, (index) {
+                  final form = _stalkerForms[index] as _StalkerFormControllers;
+                  return Container(
+                    margin: EdgeInsets.only(
+                      bottom: index == _stalkerForms.length - 1 ? 0 : 14,
+                    ),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.black26,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _primeBlue.withOpacity(0.2),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'Stalker Account #${index + 1}',
+                                style: const TextStyle(
+                                  color: _primeBlue,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            const Spacer(),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              tooltip: 'Remove Account',
+                              icon: Icon(
+                                _stalkerForms.length > 1
+                                    ? Icons.delete_outline
+                                    : Icons.clear,
+                                color: Colors.redAccent,
+                                size: 20,
+                              ),
+                              onPressed: () => _removeStalkerAccount(index),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        _buildInput(
+                          controller: form.url,
+                          hint: 'Portal URL (e.g. http://portal.example.com/c/)',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildInput(
+                          controller: form.mac,
+                          hint: 'MAC Address (e.g. 00:1A:79:XX:XX:XX)',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildInput(
+                          controller: form.dev1,
+                          hint: 'Device ID 1 (Optional)',
+                        ),
+                        const SizedBox(height: 10),
+                        _buildInput(
+                          controller: form.dev2,
+                          hint: 'Device ID 2 (Optional)',
+                        ),
+                      ],
+                    ),
+                  );
+                }),
               ],
             ),
           ),
